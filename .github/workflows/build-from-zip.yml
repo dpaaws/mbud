@@ -1,0 +1,99 @@
+name: Build dari ZIP
+
+# Cara pakai: upload file .zip ke folder inbox/ di repo (lewat web GitHub), lalu commit.
+# Workflow ini mengekstrak ZIP di CI, jadi tidak perlu unzip di lokal.
+# Catatan: workflow yang dipakai selalu yang ada di repo ini, bukan yang di dalam ZIP.
+
+on:
+  push:
+    paths:
+      - 'inbox/*.zip'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Path ZIP di repo, contoh inbox/ScreenRec-catur-stockfish.zip (kosongkan untuk ZIP terbaru di inbox/)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write   # untuk membuat release, supaya APK bisa diunduh dari HP
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # butuh riwayat penuh untuk mencari ZIP terbaru
+
+      - name: Tentukan ZIP yang akan dibuild
+        id: pick
+        shell: bash
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+        run: |
+          ZIP="$ZIP_INPUT"
+          if [ -z "$ZIP" ]; then
+            # ZIP terakhir yang ditambah/diubah di inbox/ (commit terbaru yang menyentuh inbox/*.zip)
+            ZIP=$(git log -1 --diff-filter=AM --name-only --format= -- 'inbox/*.zip' | grep -E '^inbox/.+\.zip$' | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "ZIP tidak ditemukan. Upload file .zip ke folder inbox/ lalu commit."
+            exit 1
+          fi
+          echo "ZIP yang dipakai: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Ekstrak ZIP ke folder sementara
+        id: extract
+        shell: bash
+        env:
+          ZIP: ${{ steps.pick.outputs.zip }}
+        run: |
+          DEST="$RUNNER_TEMP/src"
+          rm -rf "$DEST" && mkdir -p "$DEST"
+          unzip -q "$ZIP" -d "$DEST"
+          # Cari folder yang berisi settings.gradle (ZIP boleh dengan atau tanpa folder luar)
+          GRADLE_FILE=$(find "$DEST" -name settings.gradle -not -path '*/build/*' | head -n 1 || true)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "settings.gradle tidak ditemukan di dalam ZIP"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$GRADLE_FILE")
+          echo "Folder proyek: $PROJECT_DIR"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Siapkan JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Siapkan Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK debug
+        # Di dalam Gradle juga dibuild libstockfish.so (butuh Android NDK, sudah ada di runner Ubuntu).
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.extract.outputs.dir }}
+        run: |
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --stacktrace
+
+      - name: Simpan APK sebagai artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenRec-catur-debug
+          path: ${{ steps.extract.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Buat release agar APK bisa diunduh dari HP
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: ${{ steps.extract.outputs.dir }}/app/build/outputs/apk/debug/*.apk
